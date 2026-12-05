@@ -22,6 +22,7 @@ pub fn workflow() -> LoadedWorkflow {
         spec.fix.agent = Some(config::IMPLEMENTER.into());
         spec.review.reviewers[0].agent = Some(config::REVIEWER.into());
         spec.review.max_rounds = 2;
+        spec.review.reask = crate::workflow_config::ReaskMode::Fresh;
         spec.review.on_limit = OnLimit::Finish;
         spec
     });

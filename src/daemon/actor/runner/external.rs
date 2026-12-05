@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use serde_json::{json, Value};
 use warpforge_protocol as wire;
 
@@ -12,6 +10,27 @@ use crate::external_mcp::{
 };
 
 impl Daemon {
+    pub(super) fn runner_external_task(&self, id: &str) -> bool {
+        self.tasks
+            .get(id)
+            .is_some_and(|task| task.tags.iter().any(|tag| tag == TAG))
+    }
+
+    pub(super) fn runner_hold_external_recovery(&mut self, entry: &wire::RunnerEntry) {
+        if let Some(mut run) = entry
+            .run_id
+            .as_ref()
+            .and_then(|id| self.runner.runs.get(id))
+            .cloned()
+        {
+            run.outcome = wire::ItemRunOutcome::DeliveryFailed;
+            run.detail = Some(config::PUBLICATION_HOLD.into());
+            self.runner_put_run(run, false);
+        }
+        self.runner_end_entry(&entry.task_id);
+        self.runner_emit(&entry.project);
+    }
+
     pub(super) async fn runner_external_create(
         &mut self,
         config: &Config,
@@ -40,15 +59,15 @@ impl Daemon {
                     .into(),
             );
         }
-        if request.authorize_draft
-            && (!config.deployment_isolation_confirmed || config.checks.is_empty())
-        {
-            return Err("draft delivery needs locally confirmed deployment isolation and verification commands".into());
+        if request.authorize_draft {
+            return Err(crate::external_mcp::config::PUBLICATION_HOLD.into());
         }
         let project_path = self
             .project_path(&config.project)
             .ok_or("register the pilot project in Warpforge")?;
-        crate::external_mcp::verify::check_repository(Path::new(&project_path), config).await?;
+        if std::path::Path::new(&project_path) != config.project_path {
+            return Err("registered project path differs from the approved canonical path".into());
+        }
         if self.runner_settings(&config.project).max_concurrent != 2 {
             return Err("configure the registered project's Factory concurrency to 2".into());
         }
@@ -123,7 +142,6 @@ impl Daemon {
                 let task = self.tasks.get(&op.task_id);
                 json!({
                     "task_id": op.task_id,
-                    "title": task.map(|task| task.title.as_str()),
                     "status": task.map(|task| task.status.to_string()),
                 })
             })
@@ -137,19 +155,17 @@ impl Daemon {
         id: &str,
     ) -> Result<Value, String> {
         let owned_id = id.to_owned();
-        let (operation, stored_run, report, events) =
-            store_read(self.store.clone(), move |store| {
-                anyhow::Ok((
-                    store.external_task(&owned_id)?,
-                    store.latest_item_run_of_task(&owned_id)?,
-                    store.external_verification(&owned_id)?,
-                    store.external_workflow_tail(&owned_id)?,
-                ))
-            })
-            .await
-            .ok_or("Factory database unavailable")?
-            .map_err(|_| "could not read task")?;
-        let op = operation
+        let (operation, stored_run, report) = store_read(self.store.clone(), move |store| {
+            anyhow::Ok((
+                store.external_task(&owned_id)?,
+                store.latest_item_run_of_task(&owned_id)?,
+                store.external_verification(&owned_id)?,
+            ))
+        })
+        .await
+        .ok_or("Factory database unavailable")?
+        .map_err(|_| "could not read task")?;
+        operation
             .filter(|op| allowed(config, op))
             .ok_or("external task not found")?;
         let task = self.tasks.get(id);
@@ -159,74 +175,29 @@ impl Daemon {
             .and_then(|entry| entry.run_id.as_ref())
             .and_then(|id| self.runner.runs.get(id));
         let attempt = active_attempt.or(stored_run.as_ref());
-        let worktree = task.and_then(|t| t.worktree.as_deref());
         let checkpoint = run.and_then(|r| r.external_review.as_ref());
-        let verification_current = match (&report, worktree) {
-            (Some(report), Some(path)) if report.worktree == Path::new(path) => {
-                crate::external_mcp::verify::same_candidate(Path::new(path), &report.candidate_sha)
-                    .await
-            }
-            _ => false,
-        };
         let stage = match entry.map(|entry| entry.state) {
             Some(wire::RunnerEntryState::Queued) => json!("queued"),
-            Some(wire::RunnerEntryState::Delivering) if !verification_current => {
-                json!("verification")
-            }
-            Some(wire::RunnerEntryState::Delivering) => json!("delivery"),
+            Some(wire::RunnerEntryState::Delivering) => json!("verification"),
             _ => json!(run.map(|run| run.wire_info().stage)),
         };
-        let findings = checkpoint.map(|c| &c.findings);
-        let log_tail: Vec<_> = events
-            .into_iter()
-            .filter_map(|update| {
-                if let wire::SessionUpdate::WorkflowEvent {
-                    event,
-                    title,
-                    stage,
-                    tone,
-                    ..
-                } = update
-                {
-                    Some(json!({
-                        "event": event, "title": crate::external_mcp::verify::redact(&title),
-                        "stage": stage, "tone": tone,
-                    }))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let waiting = run
-            .and_then(|run| run.wire_info().waiting)
-            .map(|mut waiting| {
-                waiting.question = waiting
-                    .question
-                    .map(|text| crate::external_mcp::verify::redact(&text));
-                waiting
-            });
         Ok(json!({
             "task_id": id,
             "status": task.map(|task| task.status.to_string()),
             "stage": stage,
             "implementer": config::IMPLEMENTER,
             "reviewer": config::REVIEWER,
-            "worktree": worktree,
             "base_sha": checkpoint.map(|c| &c.base_sha),
-            "candidate_sha": report.as_ref().filter(|_| verification_current).map(|r| &r.candidate_sha),
-            "verification_current": verification_current,
-            "verification": report,
+            "recorded_candidate_sha": report.as_ref().map(|r| &r.candidate_sha),
+            "verification": report.as_ref().map(|r| r.external_view()),
             "review": run.and_then(|run| run.last_verdict.map(|verdict| verdict.wire())),
-            "findings": findings,
+            "finding_count": checkpoint.map(|c| c.findings.len()),
             "fix_attempts": run.map(|r| r.history.iter().filter(|stage| stage.kind == crate::daemon::workflow::StageKind::Fix).count()),
-            "draft_pr_url": entry.and_then(|e| e.pr_url.as_ref()).or_else(|| attempt.and_then(|r| r.pr_url.as_ref())),
-            "blocker": entry.and_then(|e| e.wait.as_ref()),
-            "workflow_waiting": waiting,
+            "draft_pr_number": attempt.and_then(|r| r.pr_number),
+            "blocked": entry.is_some_and(|e| e.wait.is_some()),
             "blocked_kind": task.and_then(|t| t.blocked_kind),
             "outcome": attempt.map(|run| run.outcome),
-            "delivery_authorized": op.authorize_draft,
-            "errors": attempt.and_then(|run| run.detail.as_ref()).map(|s| crate::external_mcp::verify::redact(s)),
-            "log_tail": log_tail
+            "delivery_authorized": false
         }))
     }
 
@@ -256,29 +227,37 @@ impl Daemon {
                     self.workflow_finalize(id, crate::daemon::workflow::WorkflowOutcome::Stopped)
                         .await?;
                 }
-                wire::RunnerEntryState::Delivering if !self.runner.finishing.contains(id) => {
-                    let mut run = entry
-                        .run_id
-                        .as_ref()
-                        .and_then(|id| self.runner.runs.get(id))
-                        .cloned();
-                    self.runner_drop_entry(id);
-                    if let Some(run) = &mut run {
-                        run.outcome = wire::ItemRunOutcome::Stopped;
-                        run.detail = Some(
-                            "Draft reconciliation stopped. Inspect the task branch on GitHub."
-                                .into(),
-                        );
-                        self.runner_put_run(run.clone(), false);
-                    }
-                    self.runner_emit(&op.project);
-                    self.runner_schedule_dispatch(op.project.clone());
+                wire::RunnerEntryState::Delivering => {
+                    self.runner_cancel_external_delivery(id, &op.project);
                 }
-                _ => return Err("the task has already entered delivery".into()),
+                _ => return Err("the task is already terminal".into()),
             }
         }
         self.persist.flush().await;
         Ok(json!({ "task_id": id, "active": false }))
+    }
+
+    pub(super) fn runner_cancel_external_delivery(&mut self, id: &str, project: &str) {
+        if let Some(cancel) = self.runner.external_cancels.get(id) {
+            cancel.send_replace(true);
+        }
+        let run = self
+            .runner
+            .entries
+            .get(id)
+            .and_then(|entry| entry.run_id.as_ref())
+            .and_then(|id| self.runner.runs.get(id))
+            .cloned();
+        self.runner_drop_entry(id);
+        if let Some(mut run) = run {
+            run.outcome = wire::ItemRunOutcome::Stopped;
+            run.detail = Some(
+                "External verification or recovery cancelled. Local work was retained.".into(),
+            );
+            self.runner_put_run(run, false);
+        }
+        self.runner_emit(project);
+        self.runner_schedule_dispatch(project.into());
     }
 
     pub(crate) async fn external_operation_for_task(

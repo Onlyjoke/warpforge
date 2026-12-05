@@ -24,19 +24,31 @@ impl Daemon {
         let parent_title = parent.title.clone();
         let worktree = parent.worktree.clone();
         let project = run.project.clone();
+        if super::workflow_external::held(&run) {
+            self.workflow_runs.insert(parent_id.into(), run);
+            self.workflow_hold_external(parent_id).await;
+            return;
+        }
         if let Some(reason) = self.workflow_stage_refusal(&run, stage) {
             self.workflow_park_on_quota(parent_id, run, stage, &reason);
             return;
         }
-        if let Err(reason) =
-            super::workflow_external::checkpoint(&mut run, stage, worktree.as_deref()).await
+        let external_diff = match super::workflow_external::checkpoint(
+            &mut run,
+            stage,
+            worktree.as_deref(),
+        )
+        .await
         {
-            self.workflow_runs.insert(parent_id.to_string(), run);
-            let _ = self
-                .workflow_finalize(parent_id, WorkflowOutcome::Error(reason))
-                .await;
-            return;
-        }
+            Ok(diff) => diff,
+            Err(reason) => {
+                self.workflow_runs.insert(parent_id.to_string(), run);
+                let _ = self
+                    .workflow_finalize(parent_id, WorkflowOutcome::Error(reason))
+                    .await;
+                return;
+            }
+        };
         if stage == StageKind::Verify {
             self.workflow_spawn_verify(parent_id, run).await;
             return;
@@ -53,9 +65,9 @@ impl Daemon {
             StageKind::Review => None,
             _ => run.take_guidance(),
         };
-        // Review and fix stages see the current working-copy diff.
-        let diff = match stage {
-            StageKind::Review | StageKind::Fix => {
+        let diff = match (stage, external_diff) {
+            (_, Some(diff)) => Some(diff),
+            (StageKind::Review | StageKind::Fix, None) => {
                 let dir = worktree.clone().or_else(|| self.project_path(&project));
                 match dir {
                     Some(dir) => match crate::daemon::diff::working_diff(&dir).await {

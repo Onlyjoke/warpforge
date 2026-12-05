@@ -1,8 +1,12 @@
 mod checks;
 mod git;
+mod sandbox;
 
-pub(crate) use checks::{run_checks, same_candidate};
-pub(crate) use git::{check_repository, git_text, review_tree, validate_worktree};
+pub(crate) use checks::run_checks;
+pub(crate) use git::{
+    changed_paths, check_repository, git_text, metadata_digest, review_diff, review_tree,
+    validate_worktree,
+};
 
 /// Do not expose raw transcript or command-output lines. Summaries are only
 /// retained for review findings, with common credential-bearing forms removed.

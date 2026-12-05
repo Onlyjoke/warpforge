@@ -6,6 +6,7 @@ use serde::Deserialize;
 pub const READ: &str = "warpforge:read";
 pub const RUN: &str = "warpforge:run";
 pub const DELIVER: &str = "warpforge:deliver";
+pub const PUBLICATION_HOLD: &str = "External publication is disabled pending enforceable agent isolation and verified branch protections.";
 pub const WORKFLOW: &str = "review-loop";
 pub const IMPLEMENTER: &str = "codex";
 pub const REVIEWER: &str = "claude";
@@ -21,6 +22,10 @@ pub struct Config {
     #[serde(deserialize_with = "url")]
     pub jwks: reqwest::Url,
     pub owner_subject: String,
+    pub oauth_client_id: String,
+    pub audience: Option<String>,
+    #[serde(default = "default_read_scope")]
+    pub read_scope: String,
     pub origin: Option<String>,
     pub repository: String,
     pub project: String,
@@ -32,6 +37,8 @@ pub struct Config {
     pub deployment_isolation_confirmed: bool,
     #[serde(default)]
     pub checks: Vec<Check>,
+    #[serde(default)]
+    pub verification_change_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -43,6 +50,22 @@ pub struct Check {
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
     pub timeout_seconds: u64,
+}
+
+fn default_read_scope() -> String {
+    READ.into()
+}
+
+static ACTIVE_CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_active_path(path: PathBuf) -> Result<()> {
+    ACTIVE_CONFIG
+        .set(path)
+        .map_err(|_| anyhow::anyhow!("external MCP configuration already set"))
+}
+
+pub fn active() -> Option<Config> {
+    Config::load(ACTIVE_CONFIG.get()?).ok()
 }
 
 pub const DISCOVERY: &str = "/.well-known/oauth-protected-resource/mcp";
@@ -66,10 +89,29 @@ impl Config {
                 bail!("external MCP URLs must be HTTPS without credentials, queries or fragments");
             }
         }
-        if self.resource.path() != "/mcp"
+        let resource_path = self.resource.path();
+        let tunnel_path = resource_path
+            .strip_prefix("/v1/mcp/tunnel_")
+            .is_some_and(|id| {
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            });
+        if (resource_path != "/mcp" && !tunnel_path)
             || self.jwks.origin() != self.issuer.origin()
             || self.port == 0
             || self.owner_subject.is_empty()
+            || !atom(&self.oauth_client_id)
+            || self.read_scope.is_empty()
+            || !self
+                .read_scope
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b":-._".contains(&c))
+            || self
+                .audience
+                .as_ref()
+                .is_some_and(|value| value.is_empty() || value.chars().any(char::is_whitespace))
             || !repo_name(&self.repository)
             || !self.project_path.is_absolute()
             || !atom(&self.base)
@@ -99,9 +141,16 @@ impl Config {
         Ok(())
     }
 
+    pub fn metadata_path(&self) -> String {
+        format!(
+            "/.well-known/oauth-protected-resource{}",
+            self.resource.path()
+        )
+    }
+
     pub fn metadata_url(&self) -> String {
         let mut url = self.resource.clone();
-        url.set_path(DISCOVERY);
+        url.set_path(&self.metadata_path());
         url.into()
     }
 }
@@ -141,6 +190,8 @@ fn url<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<reqwest::Url
 /// that could route this pilot to paid API inference.
 pub fn require_subscription_environment() -> Result<()> {
     for name in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
         "ANTHROPIC_API_KEY",

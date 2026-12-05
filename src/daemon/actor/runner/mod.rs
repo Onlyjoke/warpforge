@@ -54,6 +54,7 @@ pub(crate) struct RunnerState {
     holds: HashMap<String, wire::RunnerWait>,
     /// Tasks whose off-loop wrap-up is in flight.
     finishing: HashSet<String>,
+    external_cancels: HashMap<String, tokio::sync::watch::Sender<bool>>,
     /// The Factory's hold on each project checkout, by project.
     leases: HashMap<String, wire::CheckoutLease>,
     /// Why the last checkout-mode start was refused, by project; cleared by
@@ -89,6 +90,7 @@ impl RunnerState {
             dispatches,
             holds: HashMap::new(),
             finishing: HashSet::new(),
+            external_cancels: HashMap::new(),
             leases: leases.into_iter().map(|l| (l.project.clone(), l)).collect(),
             checkout_blocks: HashMap::new(),
             forced: HashSet::new(),

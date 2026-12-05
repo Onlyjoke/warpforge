@@ -83,28 +83,6 @@ impl Store {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
-    pub fn external_workflow_tail(
-        &self,
-        id: &str,
-    ) -> Result<Vec<warpforge_protocol::SessionUpdate>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT update_json FROM session_updates WHERE task_id=?1 ORDER BY id DESC LIMIT 20",
-        )?;
-        let rows = stmt.query_map([id], |row| row.get::<_, String>(0))?;
-        let mut updates = Vec::new();
-        for row in rows {
-            let update = serde_json::from_str(&row?)?;
-            if matches!(
-                update,
-                warpforge_protocol::SessionUpdate::WorkflowEvent { .. }
-            ) {
-                updates.push(update);
-            }
-        }
-        updates.reverse();
-        Ok(updates)
-    }
-
     pub fn external_verification(&self, id: &str) -> Result<Option<Verification>> {
         let json = self
             .conn

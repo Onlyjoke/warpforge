@@ -54,7 +54,6 @@ pub(crate) struct DeliveryJob {
 pub enum Delivery {
     Opened { url: String, number: Option<u64> },
     NoChanges,
-    Unconfirmed(String),
     Failed(String),
 }
 
@@ -67,6 +66,7 @@ pub(super) struct Wrapup {
     pub store: Option<Arc<Mutex<Store>>>,
     pub open_pr: PrOpener,
     pub external: Option<Result<crate::external_mcp::tasks::ReviewCheckpoint, String>>,
+    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
     pub cmd_tx: mpsc::Sender<Command>,
 }
 
@@ -79,21 +79,25 @@ pub(super) fn spawn(wrapup: Wrapup) {
         })
         .await
         .flatten();
-        let delivery = match (wrapup.job, wrapup.external) {
-            (Some(job), Some(Ok(checkpoint))) => {
+        let delivery = match (wrapup.job, wrapup.external, wrapup.cancel) {
+            (Some(job), Some(Ok(checkpoint)), Some(cancel)) => {
                 let delivery = super::external_delivery::deliver(
                     job,
                     &wrapup.task_id,
                     checkpoint,
                     &wrapup.persist,
                     wrapup.store,
+                    cancel,
                 )
                 .await;
                 Some(delivery.unwrap_or_else(Delivery::Failed))
             }
-            (Some(_), Some(Err(reason))) => Some(Delivery::Failed(reason)),
-            (Some(job), None) => Some(deliver(job, wrapup.open_pr).await),
-            (None, _) => None,
+            (Some(_), Some(Err(reason)), _) => Some(Delivery::Failed(reason)),
+            (Some(_), Some(Ok(_)), None) => Some(Delivery::Failed(
+                "verification cancellation channel unavailable".into(),
+            )),
+            (Some(job), None, _) => Some(deliver(job, wrapup.open_pr).await),
+            (None, _, _) => None,
         };
         let _ = wrapup
             .cmd_tx

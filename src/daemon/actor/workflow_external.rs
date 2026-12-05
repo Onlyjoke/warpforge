@@ -2,18 +2,40 @@ use std::path::Path;
 
 use crate::daemon::workflow::{StageKind, WorkflowRun};
 
+pub(super) fn held(run: &WorkflowRun) -> bool {
+    run.external_review.is_some()
+}
+
+impl crate::daemon::actor::Daemon {
+    pub(super) async fn workflow_hold_external(&mut self, parent_id: &str) {
+        let _ = self
+            .workflow_finalize(
+                parent_id,
+                crate::daemon::workflow::WorkflowOutcome::Error(
+                    crate::external_mcp::config::PUBLICATION_HOLD.into(),
+                ),
+            )
+            .await;
+    }
+}
+
 pub(super) async fn checkpoint(
     run: &mut WorkflowRun,
     stage: StageKind,
     worktree: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let Some(checkpoint) = run.external_review.as_mut() else {
-        return Ok(());
+        return Ok(None);
     };
     let worktree = Path::new(worktree.ok_or("external Factory requires an isolated worktree")?);
+    let metadata = crate::external_mcp::verify::metadata_digest(worktree).await?;
     if checkpoint.base_sha.is_empty() {
+        checkpoint.git_metadata_sha256 = Some(metadata.clone());
         checkpoint.base_sha =
             crate::external_mcp::verify::git_text(worktree, &["rev-parse", "HEAD"]).await?;
+    }
+    if checkpoint.git_metadata_sha256.as_ref() != Some(&metadata) {
+        return Err("Git configuration or hooks changed since implementation started".into());
     }
     if stage == StageKind::Fix {
         checkpoint.tree_sha = None;
@@ -26,9 +48,12 @@ pub(super) async fn checkpoint(
         {
             return Err("the candidate changed while independent review was interrupted".into());
         }
+        let diff =
+            crate::external_mcp::verify::review_diff(worktree, &checkpoint.base_sha, &tree).await?;
         checkpoint.tree_sha = Some(tree);
+        return Ok(Some(diff));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) async fn reviewer_preserved_candidate(
@@ -39,6 +64,10 @@ pub(super) async fn reviewer_preserved_candidate(
         return Ok(());
     };
     let worktree = Path::new(worktree.ok_or("independent review lost its isolated worktree")?);
+    let metadata = crate::external_mcp::verify::metadata_digest(worktree).await?;
+    if checkpoint.git_metadata_sha256.as_ref() != Some(&metadata) {
+        return Err("Git configuration or hooks changed during independent review".into());
+    }
     let tree = crate::external_mcp::verify::review_tree(worktree).await?;
     if checkpoint.tree_sha.as_ref() != Some(&tree) {
         return Err(
@@ -76,8 +105,17 @@ mod tests {
         checkpoint(&mut run, StageKind::Implement, path)
             .await
             .unwrap();
+        std::fs::write(repo.join("committed.txt"), "already committed\n").unwrap();
+        git(&repo, &["add", "committed.txt"]).await;
+        git(&repo, &["commit", "-m", "implementer commit"]).await;
         std::fs::write(repo.join("fixture"), "implemented").unwrap();
-        checkpoint(&mut run, StageKind::Review, path).await.unwrap();
+        let diff = checkpoint(&mut run, StageKind::Review, path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(diff.contains("+++ b/committed.txt"));
+        assert!(diff.contains("+already committed"));
+        assert!(diff.contains("+++ b/fixture"));
         reviewer_preserved_candidate(&run, path).await.unwrap();
 
         std::fs::write(repo.join("untracked"), "reviewer change").unwrap();

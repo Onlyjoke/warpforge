@@ -302,6 +302,14 @@ impl Daemon {
         let Some(entry) = self.runner.entries.get(task_id).cloned() else {
             return Err(false);
         };
+        if self.runner_external_task(task_id) {
+            return Err(self.runner_set_waiting(
+                task_id,
+                Some(wire::RunnerWait::Other {
+                    detail: crate::external_mcp::config::PUBLICATION_HOLD.into(),
+                }),
+            ));
+        }
         let item = match entry.item_id.as_deref() {
             None => None,
             Some(item_id) => match self.runner_read_item(&entry.project, item_id) {
@@ -329,34 +337,26 @@ impl Daemon {
             entry.agent.as_deref(),
             entry.model.as_deref(),
         );
-        let external = self.tasks.get(task_id).is_some_and(|task| {
-            task.tags
-                .iter()
-                .any(|tag| tag == crate::external_mcp::tasks::TAG)
-        });
-        let spec = match crate::external_mcp::load_workflow(
-            std::path::Path::new(path),
-            &workflow,
-            external,
-        )
-        .map(|loaded| loaded.spec)
-        {
-            Some(Ok(spec)) => spec,
-            Some(Err(error)) => {
-                let wait = wire::RunnerWait::WorkflowInvalid {
-                    workflow,
-                    error: error.to_string(),
-                };
-                return Err(self.runner_set_waiting(task_id, Some(wait)));
-            }
-            None => {
-                let wait = wire::RunnerWait::WorkflowInvalid {
-                    workflow,
-                    error: "no workflow by that name".to_string(),
-                };
-                return Err(self.runner_set_waiting(task_id, Some(wait)));
-            }
-        };
+        let spec =
+            match crate::workflow_config::load_workflow(std::path::Path::new(path), &workflow)
+                .map(|loaded| loaded.spec)
+            {
+                Some(Ok(spec)) => spec,
+                Some(Err(error)) => {
+                    let wait = wire::RunnerWait::WorkflowInvalid {
+                        workflow,
+                        error: error.to_string(),
+                    };
+                    return Err(self.runner_set_waiting(task_id, Some(wait)));
+                }
+                None => {
+                    let wait = wire::RunnerWait::WorkflowInvalid {
+                        workflow,
+                        error: "no workflow by that name".to_string(),
+                    };
+                    return Err(self.runner_set_waiting(task_id, Some(wait)));
+                }
+            };
         if agent.is_empty() {
             let wait = wire::RunnerWait::Other {
                 detail: "no agent is set up".to_string(),

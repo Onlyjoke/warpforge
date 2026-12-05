@@ -23,6 +23,9 @@ struct Server {
     config: Arc<Config>,
     auth: Auth,
     handle: DaemonHandle,
+    read_only: bool,
+    #[cfg(test)]
+    preflight_gate: Option<Arc<tokio::sync::Barrier>>,
 }
 
 const LATEST: &str = "2025-11-25";
@@ -42,6 +45,9 @@ pub async fn serve(
             config: Arc::new(config),
             auth: Auth::new()?,
             handle,
+            read_only: true,
+            #[cfg(test)]
+            preflight_gate: None,
         }),
     )
     .await
@@ -51,7 +57,14 @@ async fn serve_state(listener: TcpListener, state: Arc<Server>) -> anyhow::Resul
     let concurrency = Arc::new(Semaphore::new(32));
     loop {
         let permit = concurrency.clone().acquire_owned().await?;
-        let (socket, _) = listener.accept().await?;
+        let (socket, _) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                eprintln!("external MCP listener accept failed: {error}");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+        };
         let state = state.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -78,14 +91,15 @@ impl Server {
         }
         let path = req.uri().path();
         if req.method() == Method::GET
-            && matches!(path, DISCOVERY | "/.well-known/oauth-protected-resource")
+            && (matches!(path, DISCOVERY | "/.well-known/oauth-protected-resource")
+                || path == self.config.metadata_path())
         {
             return respond(
                 StatusCode::OK,
                 json!({
                     "resource": self.config.resource.as_str(),
                     "authorization_servers": [self.config.issuer.as_str()],
-                    "scopes_supported": [READ, RUN, DELIVER],
+                    "scopes_supported": [self.config.read_scope.as_str()],
                     "bearer_methods_supported": ["header"],
                 }),
             );
@@ -102,13 +116,17 @@ impl Server {
                 scheme.eq_ignore_ascii_case("bearer").then_some(token)
             });
         let Some(token) = token else {
-            return self.challenge(StatusCode::UNAUTHORIZED, READ, None);
+            return self.challenge(StatusCode::UNAUTHORIZED, &self.config.read_scope, None);
         };
         let Some(scopes) = self.auth.verify(&self.config, token).await else {
             return self.challenge(StatusCode::UNAUTHORIZED, READ, Some("invalid_token"));
         };
-        if !scopes.contains(READ) {
-            return self.challenge(StatusCode::FORBIDDEN, READ, Some("insufficient_scope"));
+        if !scopes.contains(&self.config.read_scope) {
+            return self.challenge(
+                StatusCode::FORBIDDEN,
+                &self.config.read_scope,
+                Some("insufficient_scope"),
+            );
         }
         if req.method() != Method::POST {
             let mut response = empty(StatusCode::METHOD_NOT_ALLOWED);
@@ -198,7 +216,7 @@ impl Server {
                 })
             }
             "ping" => json!({}),
-            "tools/list" => json!({ "tools": tools() }),
+            "tools/list" => json!({ "tools": tools(&self.config.read_scope, self.read_only) }),
             "tools/call" => {
                 let Some(tool) = message.params["name"].as_str() else {
                     return respond(StatusCode::OK, rpc_error(id, -32602, "Missing tool name"));
@@ -207,10 +225,22 @@ impl Server {
                 let Some(required) = required_scope(tool, params) else {
                     return respond(StatusCode::OK, rpc_error(id, -32602, "Unknown tool"));
                 };
-                if !required.iter().all(|scope| scopes.contains(*scope)) {
+                let required: Vec<_> = required
+                    .iter()
+                    .map(|scope| {
+                        if *scope == READ {
+                            self.config.read_scope.as_str()
+                        } else {
+                            *scope
+                        }
+                    })
+                    .collect();
+                if (self.read_only && required.len() > 1)
+                    || !required.iter().all(|scope| scopes.contains(*scope))
+                {
                     return self.challenge(
                         StatusCode::FORBIDDEN,
-                        &required.join(" "),
+                        &self.config.read_scope,
                         Some("insufficient_scope"),
                     );
                 }
@@ -261,7 +291,7 @@ impl Server {
                                     } else {
                                         "daemon_snapshot"
                                     },
-                                    "error": limit.error.as_deref().map(super::verify::redact),
+
                                 "exhausted": (!limit.windows.is_empty()).then_some(limit.exhausted)
                             })).collect();
                         json!({
@@ -275,6 +305,23 @@ impl Server {
             "create_task" => {
                 let request: CreateTask =
                     serde_json::from_value(args.clone()).map_err(|_| "invalid task arguments")?;
+                request.validate(&config)?;
+                let fingerprint = request
+                    .fingerprint()
+                    .map_err(|_| "invalid task arguments")?;
+                if config.approved_operation.as_deref() != Some(&request.operation_key)
+                    || config.approved_request_sha256.as_deref() != Some(&fingerprint)
+                    || request.authorize_draft
+                {
+                    return Err("this operation is not approved for admission".into());
+                }
+                #[cfg(test)]
+                if let Some(gate) = &self.preflight_gate {
+                    gate.wait().await;
+                    gate.wait().await;
+                }
+                // Connection tasks wait here while the actor remains available.
+                super::verify::check_repository(&config.project_path, &config).await?;
                 RunnerCommand::ExternalCreate {
                     config,
                     request: Box::new(request),
@@ -362,7 +409,7 @@ fn required_scope(tool: &str, args: &Value) -> Option<&'static [&'static str]> {
     })
 }
 
-fn tools() -> Vec<Value> {
+fn tools(read_scope: &str, read_only_mode: bool) -> Vec<Value> {
     let mut tools = Vec::new();
     let empty = json!({"type": "object", "additionalProperties": false});
     let id = json!({
@@ -390,7 +437,12 @@ fn tools() -> Vec<Value> {
             },
         }), false),
     ] {
-        let scopes = if name == "create_task" { &[READ, RUN, DELIVER][..] } else { required_scope(name, &Value::Null).unwrap() };
+        if read_only_mode && !read_only {
+            continue;
+        }
+        let scopes: Vec<_> = required_scope(name, &Value::Null).unwrap().iter().map(|scope| {
+            if *scope == READ { read_scope } else { *scope }
+        }).collect();
         let security = json!([{"type": "oauth2", "scopes": scopes}]);
         tools.push(json!({
             "name": name, "description": description, "inputSchema": schema,

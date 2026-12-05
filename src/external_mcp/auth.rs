@@ -30,6 +30,7 @@ struct Claims {
     nbf: Option<i64>,
     #[serde(default)]
     scope: String,
+    azp: String,
 }
 
 #[derive(Deserialize)]
@@ -132,13 +133,17 @@ fn parse(token: &str) -> Option<(Header, Claims, &str, Vec<u8>)> {
 }
 
 fn authorize(config: &Config, claims: Claims, now: i64) -> Option<HashSet<String>> {
-    let audience = config.resource.as_str();
+    let audience = config
+        .audience
+        .as_deref()
+        .unwrap_or(config.resource.as_str());
     let matches_audience = match claims.aud {
         Audience::One(value) => value == audience,
         Audience::Many(values) => values.iter().any(|value| value == audience),
     };
     if claims.iss != config.issuer.as_str()
         || claims.sub != config.owner_subject
+        || claims.azp != config.oauth_client_id
         || !matches_audience
         || claims.exp <= now
         || claims.nbf.is_some_and(|date| date > now)
@@ -211,12 +216,12 @@ mod tests {
         let config = serde_json::from_value(json!({
             "port": 8789, "resource": "https://wf.example/mcp",
             "issuer": "https://tenant.example/", "jwks": "https://tenant.example/jwks",
-            "owner_subject": "auth0|owner", "repository": "test/repo",
+            "owner_subject": "auth0|owner", "oauth_client_id": "pilot", "repository": "test/repo",
             "project": "test", "project_path": "/tmp/repo", "base": "main"
         }))
         .unwrap();
         let claims = json!({
-            "iss": "https://tenant.example/", "sub": "auth0|owner",
+            "iss": "https://tenant.example/", "sub": "auth0|owner", "azp": "pilot",
             "aud": ["https://wf.example/mcp", "https://tenant.example/userinfo"],
             "exp": 10, "scope": "warpforge:read warpforge:run"
         });
@@ -225,6 +230,7 @@ mod tests {
         for (field, invalid) in [
             ("iss", json!("https://other.example/")),
             ("sub", json!("auth0|other")),
+            ("azp", json!("different-client")),
             ("aud", json!("https://paos.example/mcp")),
             ("exp", json!(9)),
             ("nbf", json!(10)),

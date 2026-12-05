@@ -44,6 +44,21 @@ impl Daemon {
                 eprintln!("[runner] stopping {task_id}: {error}");
             }
         }
+        let verifying: Vec<_> = self
+            .runner
+            .external_cancels
+            .keys()
+            .filter(|id| {
+                self.runner
+                    .entries
+                    .get(*id)
+                    .is_some_and(|entry| entry.project == project)
+            })
+            .cloned()
+            .collect();
+        for id in verifying {
+            self.runner_cancel_external_delivery(&id, project);
+        }
         self.runner_emit(project);
         Ok(())
     }

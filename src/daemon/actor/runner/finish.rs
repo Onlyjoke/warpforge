@@ -192,28 +192,25 @@ impl Daemon {
         job: Option<DeliveryJob>,
     ) {
         self.runner.finishing.insert(task_id.clone());
-        let external = self
-            .tasks
-            .get(&task_id)
-            .filter(|task| {
-                task.tags
-                    .iter()
-                    .any(|tag| tag == crate::external_mcp::tasks::TAG)
-            })
-            .map(|_| {
-                self.workflow_runs
-                    .get(&task_id)
-                    .and_then(|run| {
-                        (run.last_verdict == Some(crate::daemon::workflow::Verdict::Approve)
-                            && run.round <= 2
-                            && run.extra_rounds == 0)
-                            .then(|| run.external_review.clone())
-                            .flatten()
-                    })
-                    .ok_or_else(|| {
-                        "the required independent review did not approve this candidate".to_string()
-                    })
-            });
+        let external = self.runner_external_task(&task_id).then(|| {
+            self.workflow_runs
+                .get(&task_id)
+                .and_then(|run| {
+                    (run.last_verdict == Some(crate::daemon::workflow::Verdict::Approve)
+                        && run.round <= 2
+                        && run.extra_rounds == 0)
+                        .then(|| run.external_review.clone())
+                        .flatten()
+                })
+                .ok_or_else(|| {
+                    "the required independent review did not approve this candidate".to_string()
+                })
+        });
+        let cancel = external.as_ref().map(|_| {
+            let (sender, receiver) = tokio::sync::watch::channel(false);
+            self.runner.external_cancels.insert(task_id.clone(), sender);
+            receiver
+        });
         deliver::spawn(Wrapup {
             task_id,
             run_id,
@@ -223,6 +220,7 @@ impl Daemon {
             store: self.store.clone(),
             open_pr: self.runner.open_pr.clone(),
             external,
+            cancel,
             cmd_tx: self.cmd_tx.clone(),
         });
     }
@@ -258,6 +256,14 @@ impl Daemon {
         delivery: Option<Delivery>,
     ) {
         self.runner.finishing.remove(task_id);
+        if self
+            .runner
+            .external_cancels
+            .remove(task_id)
+            .is_some_and(|signal| *signal.borrow())
+        {
+            return;
+        }
         let Some(mut run) = self.runner.runs.get(run_id).cloned() else {
             return;
         };
@@ -269,20 +275,6 @@ impl Daemon {
             .get(task_id)
             .filter(|e| e.run_id.as_deref() == Some(run_id))
             .cloned();
-        if let Some(Delivery::Unconfirmed(reason)) = &delivery {
-            if entry.is_some() {
-                if run.detail.as_ref() != Some(reason) {
-                    self.workflow_timeline(
-                        task_id,
-                        "Draft delivery is awaiting GitHub reconciliation.",
-                    );
-                }
-                run.detail = Some(reason.clone());
-                self.runner_put_run(run, true);
-                self.runner_emit(&project);
-                return;
-            }
-        }
         if let Some(delivery) = delivery.as_ref() {
             self.runner_report_delivery(task_id, delivery);
         }
@@ -309,7 +301,7 @@ impl Daemon {
                 run.detail = Some("the pipeline succeeded but changed nothing".to_string());
                 self.runner_end_entry(task_id);
             }
-            (Some(Delivery::Failed(reason) | Delivery::Unconfirmed(reason)), _) => {
+            (Some(Delivery::Failed(reason)), _) => {
                 run.outcome = wire::ItemRunOutcome::DeliveryFailed;
                 run.detail = Some(reason);
                 self.runner_end_entry(task_id);
@@ -396,6 +388,10 @@ impl Daemon {
                     }
                 }
                 wire::RunnerEntryState::Delivering if !self.runner.finishing.contains(&task_id) => {
+                    if self.runner_external_task(&task_id) {
+                        self.runner_hold_external_recovery(&entry);
+                        continue;
+                    }
                     let mut entry = entry;
                     entry.state = wire::RunnerEntryState::Running;
                     self.runner.entries.insert(task_id.clone(), entry);

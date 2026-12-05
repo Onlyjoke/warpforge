@@ -1,13 +1,18 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use super::deliver::{pr_number, stage_change, Delivery, DeliveryJob};
-use crate::daemon::diff;
+use tokio::sync::watch;
+
+use super::deliver::{Delivery, DeliveryJob};
 use crate::daemon::runtime::{store_read, Ask, Persist};
 use crate::daemon::store::Store;
-use crate::external_mcp::tasks::ReviewCheckpoint;
-use crate::external_mcp::verify::{git_text, run_checks, same_candidate, validate_worktree};
+use crate::external_mcp::{
+    config::{self, Config},
+    tasks::{Operation, ReviewCheckpoint},
+    verify::{
+        changed_paths, git_text, metadata_digest, review_tree, run_checks, validate_worktree,
+    },
+};
 
 pub(super) async fn deliver(
     job: DeliveryJob,
@@ -15,129 +20,142 @@ pub(super) async fn deliver(
     review: ReviewCheckpoint,
     persist: &Persist,
     store: Option<Arc<Mutex<Store>>>,
+    cancel: watch::Receiver<bool>,
 ) -> Result<Delivery, String> {
     let id = task_id.to_string();
-    let (operation, saved) = store_read(store, move |store| {
-        anyhow::Ok((store.external_task(&id)?, store.external_verification(&id)?))
-    })
-    .await
-    .ok_or("external delivery database unavailable")?
-    .map_err(|_| "could not read external delivery and verification state")?;
-    let op = operation.ok_or("this task has no external delivery authorization")?;
-    if !op.authorize_draft || op.checks.is_empty() || job.base.as_deref() != Some(&op.base) {
-        return Err(
-            "task needs its original delivery authorization, base and verification commands".into(),
-        );
+    let op = store_read(store, move |store| store.external_task(&id))
+        .await
+        .ok_or("external delivery database unavailable")?
+        .map_err(|_| "could not read external delivery state")?
+        .ok_or("this task has no external delivery authorization")?;
+    let live = config::active();
+    let live =
+        authorized(live.as_ref(), &op).ok_or("external authorization is absent or revoked")?;
+    if *cancel.borrow() {
+        return Err("external verification was cancelled".into());
     }
     let worktree = Path::new(&job.worktree);
     validate_worktree(&op, worktree).await?;
+    let metadata = metadata_digest(worktree).await?;
+    if review.git_metadata_sha256.as_ref() != Some(&metadata) {
+        return Err("Git configuration or hooks differ from the review checkpoint".into());
+    }
     let reviewed_tree = review
         .tree_sha
         .ok_or("independent review did not checkpoint the candidate")?;
-    let staged = stage_change(&job).await?;
-    let staged_tree = git_text(worktree, &["write-tree"]).await?;
-    if staged_tree != reviewed_tree {
-        return Err("the candidate tree changed since independent review; preserve the worktree and review it again".into());
-    }
-    let base_tree = format!("{}^{{tree}}", review.base_sha);
-    if git_text(worktree, &["rev-parse", &base_tree]).await? == reviewed_tree {
-        return Ok(Delivery::NoChanges);
-    }
-    if staged {
-        diff::commit_staged(&job.worktree, &job.commit_subject, false)
-            .await
-            .map_err(|_| "could not commit the reviewed candidate in the task worktree")?;
+    if review_tree(worktree).await? != reviewed_tree
+        || git_text(worktree, &["rev-parse", "HEAD^{tree}"]).await? != reviewed_tree
+    {
+        return Err(
+            "retain the local worktree: verification requires the exact reviewed tree in a commit"
+                .into(),
+        );
     }
     let candidate = git_text(worktree, &["rev-parse", "HEAD"]).await?;
-    if git_text(worktree, &["rev-parse", "HEAD^{tree}"]).await? != reviewed_tree
-        || !same_candidate(worktree, &candidate).await
-    {
-        return Err("the candidate changed after the review or commit".into());
-    }
     git_text(
         worktree,
         &["merge-base", "--is-ancestor", &review.base_sha, &candidate],
     )
     .await?;
-    let approved_report = saved.is_some_and(|report| {
-        report.worktree == worktree
-            && report.candidate_sha == candidate
-            && report.checks.len() == op.checks.len()
-            && report.checks.iter().all(|check| check.status == "passed")
-    });
-    if !approved_report {
-        let log_root = crate::registry::warpforge_dir().join("external-mcp");
-        let report = run_checks(&op, worktree, &candidate, &log_root).await;
-        let failure = report
-            .checks
+    if !live.checks.iter().any(|check| {
+        check.program.file_name().is_some_and(|name| name == "node")
+            && check
+                .args
+                .starts_with(&["--test".into(), "--test-reporter=tap".into()])
+    }) {
+        return Err("local verification requires a configured Node TAP check".into());
+    }
+    let paths = changed_paths(worktree, &review.base_sha, &candidate).await?;
+    if paths.split_terminator('\0').any(|path| {
+        !live
+            .verification_change_paths
             .iter()
-            .find(|check| check.status != "passed")
-            .map(|check| {
-                format!(
-                    "required verification {}: see task verification evidence",
-                    check.status
-                )
-            });
-        persist
-            .ask(Ask::ExternalVerification {
-                task_id: task_id.into(),
-                report: Box::new(report),
-            })
-            .await
-            .map_err(|_| "could not persist authoritative verification")?;
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
+            .any(|allowed| allowed == path)
+    }) {
+        return Err("the reviewed candidate changes a path outside the owner-approved verification change list".into());
     }
-
-    let branch = format!("warpforge/task/{task_id}");
-    let find = || async {
-        diff::find_verified_draft(&job.worktree, &op.repository, &branch, &op.base, &candidate)
-            .await
-            .map_err(|error| error.to_string())
-    };
-    match find().await {
-        Ok(Some(url)) => return Ok(opened(url)),
-        Ok(None) => {}
-        Err(reason) => return Ok(Delivery::Unconfirmed(reason)),
-    }
-    validate_worktree(&op, worktree).await?;
-    if !same_candidate(worktree, &candidate).await {
-        return Err(
-            "the candidate changed after verification; inspect the worktree before retrying".into(),
-        );
-    }
-    diff::push_verified_candidate(&job.worktree, &branch, &candidate)
+    let log_root = crate::registry::warpforge_dir().join("external-mcp");
+    let report = run_checks(&op, worktree, &candidate, &log_root, cancel.clone()).await;
+    let passed = report.checks.iter().all(|check| check.status == "passed");
+    persist
+        .ask(Ask::ExternalVerification {
+            task_id: task_id.into(),
+            report: Box::new(report),
+        })
         .await
-        .map_err(|error| error.to_string())?;
-    // The creation response may have been lost. Treat GitHub's exact
-    // repository/base/head result as authoritative in both cases.
-    let response = diff::open_verified_draft(
-        &job.worktree,
-        &op.repository,
-        &branch,
-        &op.base,
-        &job.title,
-        &job.body,
-    )
-    .await;
-    for delay in [0, 1, 2] {
-        tokio::time::sleep(Duration::from_secs(delay)).await;
-        if let Ok(Some(url)) = find().await {
-            return Ok(opened(url));
-        }
+        .map_err(|_| "could not persist authoritative verification")?;
+    if *cancel.borrow() {
+        return Err("external verification was cancelled".into());
     }
-    let reason = if response.is_ok() {
-        "GitHub draft creation returned successfully, but its identity is unconfirmed"
-    } else {
-        "GitHub draft publication is unconfirmed"
-    };
-    Ok(Delivery::Unconfirmed(reason.into()))
+    if !passed {
+        return Err("required verification did not pass; see local evidence".into());
+    }
+    if authorized(config::active().as_ref(), &op).is_none() {
+        return Err("external authorization was revoked during verification".into());
+    }
+    if metadata_digest(worktree).await? != metadata
+        || git_text(worktree, &["rev-parse", "HEAD"]).await? != candidate
+        || review_tree(worktree).await? != reviewed_tree
+    {
+        return Err("candidate or Git metadata changed during verification".into());
+    }
+    // This build has no external remote mutation path. A verified local
+    // candidate stays available for independent review and manual inspection.
+    Err(config::PUBLICATION_HOLD.into())
 }
 
-fn opened(url: String) -> Delivery {
-    Delivery::Opened {
-        number: pr_number(&url),
-        url,
+fn authorized<'a>(config: Option<&'a Config>, op: &Operation) -> Option<&'a Config> {
+    let live = config?;
+    (op.authorize_draft
+        && live.deployment_isolation_confirmed
+        && live.repository == op.repository
+        && live.project == op.project
+        && live.project_path == op.project_path
+        && live.base == op.base
+        && live.approved_operation.as_ref() == Some(&op.key)
+        && live.approved_request_sha256.as_ref() == Some(&op.fingerprint)
+        && live.checks == op.checks
+        && !op.checks.is_empty()
+        && !live.verification_change_paths.is_empty())
+    .then_some(live)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stored_approval_cannot_resume_after_restart_without_matching_live_authority() {
+        let mut live: Config = serde_json::from_value(json!({
+            "port": 8787, "resource": "https://local.example/mcp",
+            "issuer": "https://tenant.example/", "jwks": "https://tenant.example/jwks",
+            "owner_subject": "auth0|fixture", "oauth_client_id": "pilot",
+            "project": "fixture", "project_path": "/tmp/fixture",
+            "repository": "owner/fixture", "base": "main",
+            "approved_operation": "approved", "approved_request_sha256": "hash",
+            "deployment_isolation_confirmed": true,
+            "verification_change_paths": ["fixture.txt"],
+            "checks": [{"program": "/usr/bin/true", "timeout_seconds": 2}],
+        }))
+        .unwrap();
+        let operation = Operation {
+            key: "approved".into(),
+            fingerprint: "hash".into(),
+            task_id: "fixture".into(),
+            repository: live.repository.clone(),
+            project: live.project.clone(),
+            project_path: live.project_path.clone(),
+            base: live.base.clone(),
+            authorize_draft: true,
+            checks: live.checks.clone(),
+        };
+        assert!(authorized(Some(&live), &operation).is_some());
+        assert!(authorized(None, &operation).is_none());
+        live.deployment_isolation_confirmed = false;
+        assert!(authorized(Some(&live), &operation).is_none());
+        live.deployment_isolation_confirmed = true;
+        live.approved_operation = None;
+        assert!(authorized(Some(&live), &operation).is_none());
     }
 }

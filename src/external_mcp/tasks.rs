@@ -30,10 +30,10 @@ impl CreateTask {
             || self.implementer != config::IMPLEMENTER
             || self.reviewer != config::REVIEWER
             || self.title.trim().is_empty()
-            || self.title.len() > 140
+            || self.title.chars().count() > 140
             || self.title.contains(['\n', '\r', '\0'])
             || self.instructions.trim().is_empty()
-            || self.instructions.len() > 16_000
+            || self.instructions.chars().count() > 16_000
             || self.instructions.contains('\0')
         {
             return Err(
@@ -67,6 +67,8 @@ pub struct ReviewCheckpoint {
     pub base_sha: String,
     pub tree_sha: Option<String>,
     #[serde(default)]
+    pub git_metadata_sha256: Option<String>,
+    #[serde(default)]
     pub findings: Vec<ReviewFinding>,
 }
 
@@ -97,4 +99,55 @@ pub struct CheckResult {
     pub passed: Option<u64>,
     pub failed: Option<u64>,
     pub skipped: Option<u64>,
+}
+
+impl Verification {
+    pub fn external_view(&self) -> serde_json::Value {
+        let checks: Vec<_> = self.checks.iter().map(|check| {
+            serde_json::json!({
+                "status": match check.status.as_str() {
+                    status @ ("passed" | "failed" | "skipped" | "timed_out" | "cancelled" |
+                        "candidate_changed" | "test_evidence_incomplete" | "unavailable") => status,
+                    _ => "unavailable",
+                },
+                "exit_code": check.exit_code,
+                "started_at": check.started_at,
+                "finished_at": check.finished_at,
+                "passed": check.passed,
+                "failed": check.failed,
+                "skipped": check.skipped,
+            })
+        }).collect();
+        serde_json::json!({"checks": checks})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_report_omits_local_paths_and_configured_values() {
+        let report = Verification {
+            worktree: "/private/fixture/marker".into(),
+            candidate_sha: "fixture".into(),
+            checks: vec![CheckResult {
+                program: "/private/fixture/marker".into(),
+                args: vec!["fixture-marker".into()],
+                env: [("FIXTURE".into(), "fixture-marker".into())].into(),
+                log: Some("/private/fixture/marker".into()),
+                started_at: 1,
+                finished_at: 2,
+                exit_code: Some(0),
+                status: "passed".into(),
+                passed: Some(1),
+                failed: Some(0),
+                skipped: Some(0),
+            }],
+        };
+        let view = report.external_view();
+        assert_eq!(view["checks"][0]["passed"], 1);
+        assert!(!view.to_string().contains("marker"));
+        assert!(!view.to_string().contains("FIXTURE"));
+    }
 }

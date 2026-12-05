@@ -47,7 +47,7 @@ fn friendly_gh_error(stderr: &str) -> String {
 /// Requires `gh` on PATH and authenticated. Returns the PR URL. If a PR for the
 /// branch already exists, returns its URL instead of erroring.
 pub async fn create_pr(repo: &str, title: &str, body: &str, base: Option<&str>) -> Result<String> {
-    open_pr(repo, title, body, base, false, None).await
+    open_pr(repo, title, body, base, false).await
 }
 
 /// [`create_pr`], opened as a draft.
@@ -57,28 +57,21 @@ pub async fn create_draft_pr(
     body: &str,
     base: Option<&str>,
 ) -> Result<String> {
-    open_pr(repo, title, body, base, true, None).await
+    open_pr(repo, title, body, base, true).await
 }
 
-pub(super) async fn open_pr(
+async fn open_pr(
     repo: &str,
     title: &str,
     body: &str,
     base: Option<&str>,
     draft: bool,
-    destination: Option<(&str, &str)>,
 ) -> Result<String> {
     let branch = current_branch(repo)
         .await
         .ok_or_else(|| anyhow!("not on a branch (detached HEAD or not a git repo)"))?;
 
     let mut args: Vec<&str> = vec!["pr", "create", "--head", &branch, "--title", title];
-    if let Some((repository, expected_branch)) = destination {
-        if expected_branch != branch {
-            bail!("the Factory branch changed before opening the draft");
-        }
-        args.extend(["--repo", repository]);
-    }
     if draft {
         args.push("--draft");
     }
@@ -109,7 +102,7 @@ pub(super) async fn open_pr(
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     // A branch that already has a PR: surface the existing one instead of failing.
-    if destination.is_none() && stderr.to_lowercase().contains("already exists") {
+    if stderr.to_lowercase().contains("already exists") {
         if let Ok(view) = gh(repo, &["pr", "view", "--json", "url", "--jq", ".url"]).await {
             if view.status.success() {
                 let url = String::from_utf8_lossy(&view.stdout).trim().to_string();

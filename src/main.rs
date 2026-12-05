@@ -110,8 +110,9 @@ fn main() -> Result<()> {
                 mcp_config.is_none() || matches!(owner, DaemonOwnerArg::External),
                 "external MCP requires an externally started daemon"
             );
-            if mcp_config.is_some() {
+            if let Some(path) = external_mcp {
                 external_mcp::config::require_subscription_environment()?;
+                external_mcp::config::set_active_path(path.canonicalize()?)?;
             }
             runtime()?.block_on(async {
                 let (store, mcp) = match mcp_config {
@@ -128,10 +129,16 @@ fn main() -> Result<()> {
                 let projects = registry::list_projects().unwrap_or_default();
                 let handle = daemon::Daemon::spawn(projects, store);
                 if let Some((listener, config)) = mcp {
-                    tokio::select! {
-                        result = external_mcp::serve(listener, config, handle.clone()) => result,
-                        result = daemon::server::serve(handle, dev, owner.into(), parent) => result,
-                    }
+                    let http_handle = handle.clone();
+                    let http = tokio::spawn(async move {
+                        if let Err(error) = external_mcp::serve(listener, config, http_handle).await
+                        {
+                            eprintln!("external MCP server stopped: {error}");
+                        }
+                    });
+                    let result = daemon::server::serve(handle, dev, owner.into(), parent).await;
+                    http.abort();
+                    result
                 } else {
                     daemon::server::serve(handle, dev, owner.into(), parent).await
                 }
